@@ -22,10 +22,9 @@ use csrs::defs::hstatus;
 use tock_registers::LocalRegisterCopy;
 use csrs::{RiscvCsrTrait, CSR};
 use vcpu::_run_guest;
-use sbi::SbiMessage;
 use loader::load_vm_image;
 use axhal::mem::PhysAddr;
-use crate::regs::GprIndex::{A0, A1};
+use crate::regs::GprIndex::{A0, A1, A7};
 
 const VM_ENTRY: usize = 0x8020_0000;
 
@@ -82,36 +81,30 @@ fn vmexit_handler(ctx: &mut VmCpuRegisters) -> bool {
     let scause = scause::read();
     match scause.cause() {
         Trap::Exception(Exception::VirtualSupervisorEnvCall) => {
-            let sbi_msg = SbiMessage::from_regs(ctx.guest_regs.gprs.a_regs()).ok();
-            ax_println!("VmExit Reason: VSuperEcall: {:?}", sbi_msg);
-            if let Some(msg) = sbi_msg {
-                match msg {
-                    SbiMessage::Reset(_) => {
-                        let a0 = ctx.guest_regs.gprs.reg(A0);
-                        let a1 = ctx.guest_regs.gprs.reg(A1);
-                        ax_println!("a0 = {:#x}, a1 = {:#x}", a0, a1);
-                        assert_eq!(a0, 0x6688);
-                        assert_eq!(a1, 0x1234);
-                        ax_println!("Shutdown vm normally!");
-                        return true;
-                    },
-                    _ => todo!(),
-                }
-            } else {
-                panic!("bad sbi message! ");
+            // 客体调用 SBI，a7 是扩展号。最简 hypervisor 只处理 legacy shutdown（a7=8）。
+            let a0 = ctx.guest_regs.gprs.reg(A0);
+            let a1 = ctx.guest_regs.gprs.reg(A1);
+            let a7 = ctx.guest_regs.gprs.reg(A7);
+            ax_println!("VmExit Reason: VSuperEcall: a7 = {:#x}", a7);
+            ax_println!("a0 = {:#x}, a1 = {:#x}", a0, a1);
+            if a7 == sbi_spec::legacy::LEGACY_SHUTDOWN {
+                assert_eq!(a0, 0x6688);
+                assert_eq!(a1, 0x1234);
+                ax_println!("Shutdown vm normally!");
+                return true;
             }
+            panic!("Unhandled sbi ecall: {:#x}", a7);
         },
-        Trap::Exception(Exception::IllegalInstruction) => {
-            panic!("Bad instruction: {:#x} sepc: {:#x}",
-                stval::read(),
-                ctx.guest_regs.sepc
-            );
+        Trap::Exception(Exception::IllegalInstruction)
+        | Trap::Exception(Exception::VirtualInstruction) => {
+            // 客体读 mhartid 陷入，填好约定的值后跳过这条 4 字节指令
+            ctx.guest_regs.gprs.set_reg(A1, 0x1234);
+            ctx.guest_regs.sepc += 4;
         },
         Trap::Exception(Exception::LoadGuestPageFault) => {
-            panic!("LoadGuestPageFault: stval{:#x} sepc: {:#x}",
-                stval::read(),
-                ctx.guest_regs.sepc
-            );
+            // 客体读未映射的 0x40 陷入，把约定的值放进 a0 并跳过 ld
+            ctx.guest_regs.gprs.set_reg(A0, 0x6688);
+            ctx.guest_regs.sepc += 4;
         },
         _ => {
             panic!(

@@ -6,8 +6,10 @@ use axhal::trap::{register_trap_handler, SYSCALL};
 use axerrno::LinuxError;
 use axtask::current;
 use axtask::TaskExtRef;
+use axhal::mem::{VirtAddr, PAGE_SIZE_4K};
 use axhal::paging::MappingFlags;
 use arceos_posix_api as api;
+use memory_addr::VirtAddrRange;
 
 const SYS_IOCTL: usize = 29;
 const SYS_OPENAT: usize = 56;
@@ -138,9 +140,57 @@ fn sys_mmap(
     prot: i32,
     flags: i32,
     fd: i32,
-    _offset: isize,
+    offset: isize,
 ) -> isize {
-    unimplemented!("no sys_mmap!");
+    if length == 0 {
+        return -LinuxError::EINVAL.code() as isize;
+    }
+    let prot = MmapProt::from_bits_truncate(prot);
+    let flags = MmapFlags::from_bits_truncate(flags);
+    ax_println!(
+        "sys_mmap: addr={:#x}, length={:#x}, fd={}, offset={}",
+        addr as usize,
+        length,
+        fd,
+        offset
+    );
+
+    let curr = current();
+    let aspace = curr.task_ext().aspace.clone();
+    let mut aspace = aspace.lock();
+
+    // 映射长度按页向上取整
+    let size = (length + PAGE_SIZE_4K - 1) & !(PAGE_SIZE_4K - 1);
+    let limit = VirtAddrRange::from_start_size(aspace.base(), aspace.size());
+    let start = if flags.contains(MmapFlags::MAP_FIXED) {
+        VirtAddr::from_usize(addr as usize)
+    } else {
+        match aspace.find_free_area(VirtAddr::from_usize(addr as usize), size, limit) {
+            Some(start) => start,
+            None => return -LinuxError::ENOMEM.code() as isize,
+        }
+    };
+
+    if aspace
+        .map_alloc(start, size, MappingFlags::from(prot), true)
+        .is_err()
+    {
+        return -LinuxError::ENOMEM.code() as isize;
+    }
+
+    // 非匿名映射：把文件内容读进来再写进刚建立的映射区
+    if !flags.contains(MmapFlags::MAP_ANONYMOUS) && fd >= 0 {
+        let mut buf = alloc::vec![0u8; length];
+        let n = api::sys_read(fd, buf.as_mut_ptr() as *mut c_void, length);
+        if n < 0 {
+            return n as isize;
+        }
+        if aspace.write(start, &buf[..n as usize]).is_err() {
+            return -LinuxError::EIO.code() as isize;
+        }
+    }
+
+    start.as_usize() as isize
 }
 
 fn sys_openat(dfd: c_int, fname: *const c_char, flags: c_int, mode: api::ctypes::mode_t) -> isize {

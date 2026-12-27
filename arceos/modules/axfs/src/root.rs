@@ -137,7 +137,16 @@ impl VfsNodeOps for RootDirectory {
             if rest_path.is_empty() {
                 ax_err!(PermissionDenied) // cannot rename mount points
             } else {
-                fs.root_dir().rename(rest_path, dst_path)
+                // 目标路径也要换算到同一个挂载点下的相对路径
+                self.lookup_mounted_fs(dst_path, |dst_fs, dst_rest| {
+                    if !Arc::ptr_eq(&fs, &dst_fs) {
+                        return ax_err!(Unsupported, "rename across filesystems");
+                    }
+                    if dst_rest.is_empty() {
+                        return ax_err!(PermissionDenied);
+                    }
+                    fs.root_dir().rename(rest_path, dst_rest)
+                })
             }
         })
     }
